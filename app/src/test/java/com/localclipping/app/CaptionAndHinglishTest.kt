@@ -59,4 +59,17 @@ class CaptionAndHinglishTest {
         assertEquals(0.0f, segments[0].startSec, 0.01f)
         assertEquals("four five", segments[1].text)
     }
+
+    @Test
+    fun `parses vosk JSON word timestamps`() {
+        val tm = com.localclipping.app.transcription.TranscriptionManager()
+        val words = mutableListOf<TranscriptWord>()
+        val texts = mutableListOf<String>()
+        val json = """{"text":"hello local clipping","result":[{"word":"hello","start":0.1,"end":0.4},{"word":"local","start":0.5,"end":0.8},{"word":"clipping","start":0.9,"end":1.3}]}"""
+        tm.parseVoskJson(json, words, texts)
+        assertEquals(3, words.size)
+        assertEquals("hello", words[0].word)
+        assertEquals(0.9f, words[2].startSec, 0.01f)
+        assertEquals(listOf("hello local clipping"), texts)
+    }
 }

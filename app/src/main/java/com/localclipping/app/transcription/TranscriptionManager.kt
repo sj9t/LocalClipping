@@ -5,7 +5,12 @@ import com.localclipping.app.data.TranscriptResult
 import com.localclipping.app.data.TranscriptWord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
@@ -19,6 +24,7 @@ class TranscriptionManager {
     companion object {
         private const val TAG = "TranscriptionManager"
         private const val SAMPLE_RATE_HZ = 16_000f
+        private val jsonParser = Json { ignoreUnknownKeys = true }
     }
 
     private var voskModel: Model? = null
@@ -101,15 +107,15 @@ class TranscriptionManager {
     ) {
         if (rawJson.isNullOrBlank()) return
         runCatching {
-            val obj = JSONObject(rawJson)
-            val text = obj.optString("text").trim()
+            val obj = jsonParser.parseToJsonElement(rawJson).jsonObject
+            val text = obj["text"]?.jsonPrimitive?.content?.trim() ?: ""
             if (text.isNotEmpty()) outTexts.add(text)
-            val arr = obj.optJSONArray("result") ?: return
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val word = item.optString("word").trim()
-                val start = item.optDouble("start", -1.0).toFloat()
-                val end = item.optDouble("end", -1.0).toFloat()
+            val arr = obj["result"] as? JsonArray ?: return
+            for (elem in arr) {
+                val item = elem as? JsonObject ?: continue
+                val word = item["word"]?.jsonPrimitive?.content?.trim() ?: ""
+                val start = item["start"]?.jsonPrimitive?.floatOrNull ?: -1f
+                val end = item["end"]?.jsonPrimitive?.floatOrNull ?: -1f
                 if (word.isNotEmpty() && start >= 0f && end >= start) {
                     outWords.add(TranscriptWord(word, start, end))
                 }

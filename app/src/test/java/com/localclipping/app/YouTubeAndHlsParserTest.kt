@@ -84,4 +84,72 @@ class YouTubeAndHlsParserTest {
         val cooldown = monitor.computeStats(newComments = 20, nowMs = now + 10_000L)
         assertFalse(cooldown.isSpike)
     }
+
+    @Test
+    fun `innertube client extracts public non-DRM stream and heatmap`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val html = """{"heatMarkerRenderer":{"timeRangeStartMillis":42000,"markerDurationMillis":5000,"heatMarkerIntensityScoreNormalized":0.95}}"""
+            server.enqueue(MockResponse().setResponseCode(200).setBody(html))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "playabilityStatus": {"status": "OK"},
+                      "videoDetails": {"title": "Public Demo", "author": "OpenDev", "lengthSeconds": "180"},
+                      "streamingData": {
+                        "formats": [
+                          {"mimeType": "video/mp4", "height": 720, "url": "https://cdn.example.com/720.mp4"}
+                        ]
+                      },
+                      "captions": {
+                        "playerCaptionsTracklistRenderer": {
+                          "captionTracks": [
+                            {"languageCode": "en", "baseUrl": "https://cdn.example.com/captions"}
+                          ]
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                )
+            )
+
+            val client = InnerTubeClient(baseUrl = server.url("/").toString().removeSuffix("/"))
+            val res = client.fetchPublicStreamInfo("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            assertTrue("Expected success on public non-DRM stream", res.isSuccess)
+            val info = res.getOrThrow()
+            assertEquals("Public Demo", info.title)
+            assertEquals("https://cdn.example.com/720.mp4", info.progressiveMp4Url)
+            assertEquals("https://cdn.example.com/captions", info.captionTrackUrl)
+            assertEquals(1, info.heatmapPeaks.size)
+            assertEquals(42_000L, info.heatmapPeaks.first().startMs)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `live chat monitor parses get_live_chat JSON actions and deduplicates IDs`() {
+        val monitor = LiveChatMonitor()
+        val json = """
+            {
+              "continuationContents": {
+                "liveChatContinuation": {
+                  "continuations": [
+                    {"invalidationContinuationData": {"continuation": "next_tok_2"}}
+                  ],
+                  "actions": [
+                    {"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "m1"}}}},
+                    {"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {"id": "m1"}}}},
+                    {"addChatItemAction": {"item": {"liveChatPaidMessageRenderer": {"id": "m2"}}}}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val count = monitor.parseLiveChatResponse(json)
+        assertEquals(2, count)
+    }
 }

@@ -3,12 +3,21 @@ package com.localclipping.app.network
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -51,22 +60,21 @@ class InnerTubeClient(
             "com.google.android.youtube/19.44.38 (Linux; U; Android 14; en_US) gzip"
         private const val WEB_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private val jsonParser = Json { ignoreUnknownKeys = true }
     }
 
     suspend fun fetchPublicStreamInfo(rawUrl: String): Result<PublicStreamInfo> = withContext(Dispatchers.IO) {
         val videoId = YouTubeUrlParser.extractVideoId(rawUrl)
             ?: return@withContext Result.failure(IllegalArgumentException("Invalid YouTube video or live stream URL."))
 
-        // 1. Fetch public watch page for InnerTube key, playability & heatmap data
         val watchInfo = runCatching { fetchWatchPageHtml(videoId) }.getOrNull()
 
-        // 2. Query Android InnerTube player endpoint for public non-DRM streams
         val playerJson = queryAndroidPlayer(videoId)
             ?: return@withContext Result.failure(IllegalStateException("Could not reach video metadata endpoint. Check network connectivity."))
 
-        val playability = playerJson.optJSONObject("playabilityStatus")
-        val status = playability?.optString("status", "") ?: ""
-        val reason = playability?.optString("reason", "") ?: ""
+        val playability = playerJson["playabilityStatus"] as? JsonObject
+        val status = playability?.get("status")?.jsonPrimitive?.content ?: ""
+        val reason = playability?.get("reason")?.jsonPrimitive?.content ?: ""
         if (status != "OK") {
             val friendly = when {
                 reason.contains("private", ignoreCase = true) ->
@@ -81,39 +89,29 @@ class InnerTubeClient(
             return@withContext Result.failure(IllegalStateException(friendly))
         }
 
-        val details = playerJson.optJSONObject("videoDetails") ?: JSONObject()
-        val title = details.optString("title", "Video Stream").ifBlank { "Video Stream" }
-        val channel = details.optString("author", "Creator").ifBlank { "Creator" }
-        val durationSec = details.optString("lengthSeconds", "0").toIntOrNull() ?: 0
-        val isLive = details.optBoolean("isLive", false) || details.optBoolean("isLiveContent", false) && durationSec == 0
-        val wasLive = details.optBoolean("isLiveContent", false)
+        val details = playerJson["videoDetails"] as? JsonObject
+        val title = details?.get("title")?.jsonPrimitive?.content?.ifBlank { null } ?: "Video Stream"
+        val channel = details?.get("author")?.jsonPrimitive?.content?.ifBlank { null } ?: "Creator"
+        val durationSec = details?.get("lengthSeconds")?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+        val isLiveFlag = details?.get("isLive")?.jsonPrimitive?.booleanOrNull ?: false
+        val wasLive = details?.get("isLiveContent")?.jsonPrimitive?.booleanOrNull ?: false
+        val isLive = isLiveFlag || (wasLive && durationSec == 0)
 
-        val streamingData = playerJson.optJSONObject("streamingData")
-        if (streamingData == null) {
-            return@withContext Result.failure(IllegalStateException("No playable public stream data returned for this video."))
-        }
+        val streamingData = playerJson["streamingData"] as? JsonObject
+            ?: return@withContext Result.failure(IllegalStateException("No playable public stream data returned for this video."))
 
-        val hlsManifestUrl = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+        val hlsManifestUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
 
         // Strictly reject DRM-protected formats (never bypass DRM)
-        val formats = mutableListOf<JSONObject>()
-        streamingData.optJSONArray("formats")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (!obj.has("drmFamilies") && obj.optString("url").isNotBlank()) {
-                    formats.add(obj)
-                }
-            }
-        }
-        val adaptiveFormats = mutableListOf<JSONObject>()
-        streamingData.optJSONArray("adaptiveFormats")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (!obj.has("drmFamilies") && obj.optString("url").isNotBlank()) {
-                    adaptiveFormats.add(obj)
-                }
-            }
-        }
+        val formats = (streamingData["formats"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            ?.filter { !it.containsKey("drmFamilies") && !it["url"]?.jsonPrimitive?.content.isNullOrBlank() }
+            ?: emptyList()
+
+        val adaptiveFormats = (streamingData["adaptiveFormats"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            ?.filter { !it.containsKey("drmFamilies") && !it["url"]?.jsonPrimitive?.content.isNullOrBlank() }
+            ?: emptyList()
 
         if (hlsManifestUrl == null && formats.isEmpty() && adaptiveFormats.isEmpty()) {
             return@withContext Result.failure(
@@ -122,24 +120,24 @@ class InnerTubeClient(
         }
 
         val progressiveMp4 = formats
-            .filter { it.optString("mimeType").contains("video/mp4") }
-            .maxByOrNull { it.optInt("height", 0) }
-            ?.optString("url")
-            ?: formats.maxByOrNull { it.optInt("height", 0) }?.optString("url")
+            .filter { it["mimeType"]?.jsonPrimitive?.content?.contains("video/mp4") == true }
+            .maxByOrNull { it["height"]?.jsonPrimitive?.intOrNull ?: 0 }
+            ?.get("url")?.jsonPrimitive?.content
+            ?: formats.maxByOrNull { it["height"]?.jsonPrimitive?.intOrNull ?: 0 }?.get("url")?.jsonPrimitive?.content
 
         val bestAdaptiveVideo = adaptiveFormats
             .filter {
-                val mime = it.optString("mimeType")
-                val h = it.optInt("height", 0)
+                val mime = it["mimeType"]?.jsonPrimitive?.content ?: ""
+                val h = it["height"]?.jsonPrimitive?.intOrNull ?: 0
                 mime.contains("video/mp4") && h in 360..1080
             }
-            .maxByOrNull { it.optInt("height", 0) }
-            ?.optString("url")
+            .maxByOrNull { it["height"]?.jsonPrimitive?.intOrNull ?: 0 }
+            ?.get("url")?.jsonPrimitive?.content
 
         val bestAdaptiveAudio = adaptiveFormats
-            .filter { it.optString("mimeType").contains("audio/mp4") }
-            .maxByOrNull { it.optInt("bitrate", 0) }
-            ?.optString("url")
+            .filter { it["mimeType"]?.jsonPrimitive?.content?.contains("audio/mp4") == true }
+            .maxByOrNull { it["bitrate"]?.jsonPrimitive?.intOrNull ?: 0 }
+            ?.get("url")?.jsonPrimitive?.content
 
         val captionTrackUrl = extractCaptionUrl(playerJson)
         val heatmapPeaks = watchInfo?.let { parseHeatmapFromHtml(it) } ?: emptyList()
@@ -218,18 +216,18 @@ class InnerTubeClient(
         }.getOrNull()
     }
 
-    private fun queryAndroidPlayer(videoId: String): JSONObject? {
-        val payload = JSONObject().apply {
+    private fun queryAndroidPlayer(videoId: String): JsonObject? {
+        val payload = buildJsonObject {
             put("videoId", videoId)
-            put("context", JSONObject().apply {
-                put("client", JSONObject().apply {
+            putJsonObject("context") {
+                putJsonObject("client") {
                     put("clientName", "ANDROID")
                     put("clientVersion", "19.44.38")
                     put("androidSdkVersion", 34)
                     put("hl", "en")
                     put("gl", "US")
-                })
-            })
+                }
+            }
             put("contentCheckOk", false)
             put("racyCheckOk", false)
         }
@@ -243,7 +241,7 @@ class InnerTubeClient(
         return try {
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: return null
-                JSONObject(raw)
+                jsonParser.parseToJsonElement(raw).jsonObject
             }
         } catch (e: Exception) {
             Log.w(TAG, "queryAndroidPlayer failed: ${e.message}")
@@ -276,18 +274,17 @@ class InnerTubeClient(
         return results.sortedByDescending { it.intensity }
     }
 
-    internal fun extractCaptionUrl(playerJson: JSONObject): String? {
-        val tracks: JSONArray = playerJson
-            .optJSONObject("captions")
-            ?.optJSONObject("playerCaptionsTracklistRenderer")
-            ?.optJSONArray("captionTracks")
+    internal fun extractCaptionUrl(playerJson: JsonObject): String? {
+        val tracks = (playerJson["captions"] as? JsonObject)
+            ?.let { it["playerCaptionsTracklistRenderer"] as? JsonObject }
+            ?.let { it["captionTracks"] as? JsonArray }
             ?: return null
 
         var fallbackUrl: String? = null
-        for (i in 0 until tracks.length()) {
-            val track = tracks.optJSONObject(i) ?: continue
-            val lang = track.optString("languageCode")
-            val url = track.optString("baseUrl").takeIf { it.isNotBlank() } ?: continue
+        for (elem in tracks) {
+            val track = elem as? JsonObject ?: continue
+            val lang = track["languageCode"]?.jsonPrimitive?.content ?: ""
+            val url = track["baseUrl"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: continue
             if (lang.startsWith("en")) return url
             if (fallbackUrl == null) fallbackUrl = url
         }

@@ -13,11 +13,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 import java.util.ArrayDeque
 
 /**
@@ -35,6 +42,7 @@ class LiveChatMonitor(
         private const val TAG = "LiveChatMonitor"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private val jsonParser = Json { ignoreUnknownKeys = true }
     }
 
     private val _stats = MutableStateFlow(LiveChatStats())
@@ -136,15 +144,15 @@ class LiveChatMonitor(
         val key = apiKey ?: return 0
         val cont = continuation ?: return 0
 
-        val bodyJson = JSONObject().apply {
-            put("context", JSONObject().apply {
-                put("client", JSONObject().apply {
+        val bodyJson = buildJsonObject {
+            putJsonObject("context") {
+                putJsonObject("client") {
                     put("clientName", "WEB")
                     put("clientVersion", "2.20241101.00.00")
                     put("hl", "en")
                     put("gl", "US")
-                })
-            })
+                }
+            }
             put("continuation", cont)
         }
 
@@ -167,31 +175,32 @@ class LiveChatMonitor(
     }
 
     internal fun parseLiveChatResponse(rawJson: String): Int {
-        val root = JSONObject(rawJson)
-        val liveCont = root.optJSONObject("continuationContents")?.optJSONObject("liveChatContinuation")
+        val root = jsonParser.parseToJsonElement(rawJson).jsonObject
+        val liveCont = (root["continuationContents"] as? JsonObject)
+            ?.get("liveChatContinuation") as? JsonObject
             ?: return 0
 
-        val continuations = liveCont.optJSONArray("continuations")
-        if (continuations != null && continuations.length() > 0) {
-            val first = continuations.optJSONObject(0)
-            val data = first?.optJSONObject("invalidationContinuationData")
-                ?: first?.optJSONObject("timedContinuationData")
-            data?.optString("continuation")?.takeIf { it.isNotBlank() }?.let {
+        val continuations = liveCont["continuations"] as? JsonArray
+        if (continuations != null && continuations.isNotEmpty()) {
+            val first = continuations[0] as? JsonObject
+            val data = (first?.get("invalidationContinuationData") as? JsonObject)
+                ?: (first?.get("timedContinuationData") as? JsonObject)
+            data?.get("continuation")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let {
                 continuation = it
             }
         }
 
-        val actions = liveCont.optJSONArray("actions") ?: return 0
+        val actions = liveCont["actions"] as? JsonArray ?: return 0
         var newMsgs = 0
-        for (i in 0 until actions.length()) {
-            val item = actions.optJSONObject(i)
-                ?.optJSONObject("addChatItemAction")
-                ?.optJSONObject("item")
+        for (elem in actions) {
+            val item = (elem as? JsonObject)
+                ?.get("addChatItemAction")?.let { it as? JsonObject }
+                ?.get("item")?.let { it as? JsonObject }
                 ?: continue
-            val renderer = item.optJSONObject("liveChatTextMessageRenderer")
-                ?: item.optJSONObject("liveChatPaidMessageRenderer")
+            val renderer = (item["liveChatTextMessageRenderer"] as? JsonObject)
+                ?: (item["liveChatPaidMessageRenderer"] as? JsonObject)
                 ?: continue
-            val id = renderer.optString("id")
+            val id = renderer["id"]?.jsonPrimitive?.content ?: ""
             if (id.isNotBlank()) {
                 if (!seenIds.add(id)) continue
                 if (seenIds.size > 1200) seenIds.clear()
