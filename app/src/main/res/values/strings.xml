@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Local Clipping</string>
+    <string name="export_notification_channel_id">local_clipping_exports</string>
+    <string name="export_notification_channel_name">Clip Exports &amp; Downloads</string>
+</resources>

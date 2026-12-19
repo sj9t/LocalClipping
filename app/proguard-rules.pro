@@ -1,0 +1,6 @@
+-keep class org.vosk.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class ai.onnxruntime.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-dontwarn com.sun.jna.**
+-dontwarn java.awt.**
